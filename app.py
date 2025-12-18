@@ -1,6 +1,7 @@
 import streamlit as st
 import streamlit_authenticator as stauth
-from query import ask  # Must be updated to use global `collection` and include citations
+
+from query import ask
 
 # --- AUTH SETUP ---
 names = ['Cocktail Team']
@@ -49,22 +50,17 @@ else:
 
         # Build conversation history
         history = [
-            {"role": m["role"], "content": m["content"]}
-            for m in st.session_state.messages if m["role"] in ["user", "assistant"]
+            {"role": m["role"], "content": m.get("content", "")}
+            for m in st.session_state.messages
+            if m["role"] in ["user", "assistant"]
         ]
 
         with st.chat_message("assistant"):
             with st.spinner("Thinking..."):
                 try:
-                    response = ask(user_input, message_history=history)
-
-                    # Extract answer and sources block
-                    if "\n\n📚 Sources:" in response:
-                        answer, sources_block = response.strip().split("\n\n📚 Sources:")
-                        sources = sources_block.strip().split("\n")
-                    else:
-                        answer = response.strip()
-                        sources = []
+                    result = ask(user_input, message_history=history, return_dict=True)
+                    answer = (result.get("answer") or result.get("answer_with_sources") or "").strip()
+                    sources = result.get("sources") or []
 
                     st.markdown("### Answer:")
                     st.markdown(answer)
