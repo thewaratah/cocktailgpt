@@ -2,6 +2,8 @@ import os
 import io
 import zipfile
 import shutil
+import json
+from datetime import datetime
 from typing import List, Dict, Any
 
 from dotenv import load_dotenv
@@ -13,9 +15,10 @@ from chromadb import PersistentClient
 from openai import OpenAI
 
 # Optional helpers you already have
-from ingest_supabase import ingest_supabase_docs
+from ingest_local import LocalIngestion
 from zip_chroma import zip_chroma_store
 from utils import format_response_with_citations
+from database import db
 
 # ---------- Env / Paths ----------
 load_dotenv()
@@ -48,9 +51,10 @@ oa = OpenAI(api_key=openai_api_key)
 
 # ---------- Optional ingestion on boot ----------
 if not SKIP_INGEST:
-    print("🚀 Ingesting from Supabase...")
+    print("🚀 Ingesting from local documents...")
     try:
-        ingest_supabase_docs(collection)
+        ingestion = LocalIngestion(chroma_path=CHROMA_PATH)
+        ingestion.ingest_directory(force=False)
     except Exception as e:
         print(f"❌ Ingest failed: {e}")
 else:
@@ -181,15 +185,33 @@ def ask(payload: Dict[str, Any]):
     """
     Body: {
       "question": str,
+      "session_id": Optional[str],  -- for conversation memory
       "history": Optional[List[{"role":"user"|"assistant","content":str}]]
     }
-    Returns: { "response": str, "sources": [str, ...] }
+    Returns: {
+      "response": str,
+      "sources": [str, ...],
+      "message_id": int,  -- for feedback
+      "conversation_id": int
+    }
     """
     try:
         question: str = (payload or {}).get("question", "").strip()
+        session_id: str = (payload or {}).get("session_id", f"session_{datetime.now().timestamp()}")
         history = (payload or {}).get("history") or []
+
         if not question:
             return JSONResponse(status_code=400, content={"error": "Question is required."})
+
+        # Get or create conversation
+        conversation_id = db.get_or_create_conversation(session_id)
+
+        # Save user message
+        user_message_id = db.add_message(
+            conversation_id=conversation_id,
+            role="user",
+            content=question
+        )
 
         # Query Chroma
         results = collection.query(
@@ -197,6 +219,13 @@ def ask(payload: Dict[str, Any]):
             n_results=5,
             include=["documents", "metadatas"]
         )
+
+        # Log analytics
+        db.log_event("query", {
+            "question": question,
+            "num_results": len(results.get("documents", [[]])[0]),
+            "session_id": session_id
+        })
 
         # Build prompt with retrieved context
         context_block = build_context_from_results(results)
@@ -223,15 +252,32 @@ def ask(payload: Dict[str, Any]):
         # Build structured sources list
         sources = results_to_sources(results)
 
+        # Save assistant message
+        assistant_message_id = db.add_message(
+            conversation_id=conversation_id,
+            role="assistant",
+            content=answer,
+            sources=sources,
+            metadata={
+                "model": OPENAI_MODEL,
+                "tokens": completion.usage.total_tokens if completion.usage else None,
+                "temperature": 0.2
+            }
+        )
+
         # Also create a '📚 Sources:' block for legacy clients (fallback)
         answer_with_block = format_response_with_citations(answer, results)
 
         return {
             "response": answer_with_block,   # includes '📚 Sources:' fallback
-            "sources": sources               # preferred by the Streamlit UI
+            "sources": sources,              # preferred by the Streamlit UI
+            "message_id": assistant_message_id,
+            "conversation_id": conversation_id,
+            "session_id": session_id
         }
 
     except Exception as e:
+        db.log_event("error", {"error": str(e), "question": question})
         return JSONResponse(status_code=500, content={"status": "error", "error": str(e)})
 
 
@@ -345,3 +391,227 @@ def export_chroma_chunk(part_num: int = Path(..., ge=1)):
     if os.path.exists(file_path):
         return FileResponse(file_path, filename=f"chroma_store_part{part_num}.zip", media_type="application/zip")
     return JSONResponse(status_code=404, content={"error": f"Part {part_num} not found."})
+
+
+# ---------- Learning & Feedback Endpoints ----------
+
+@app.post("/feedback/rating")
+def add_rating(payload: Dict[str, Any]):
+    """
+    Add thumbs up/down rating to a message.
+    Body: { "message_id": int, "rating": int (1-5) }
+    """
+    try:
+        message_id = payload.get("message_id")
+        rating = payload.get("rating")
+
+        if not message_id or rating is None:
+            return JSONResponse(status_code=400, content={"error": "message_id and rating required"})
+
+        if not (1 <= rating <= 5):
+            return JSONResponse(status_code=400, content={"error": "rating must be 1-5"})
+
+        feedback_id = db.add_feedback(
+            message_id=message_id,
+            feedback_type="rating",
+            rating=rating
+        )
+
+        # Track knowledge gap if low rating
+        if rating <= 2:
+            # Get the message to extract question
+            with db.get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    SELECT m.content, m.sources
+                    FROM messages m
+                    WHERE m.id = ?
+                """, (message_id,))
+                row = cursor.fetchone()
+                if row:
+                    # Find the user question (previous message)
+                    cursor.execute("""
+                        SELECT content FROM messages
+                        WHERE conversation_id = (
+                            SELECT conversation_id FROM messages WHERE id = ?
+                        )
+                        AND id < ?
+                        AND role = 'user'
+                        ORDER BY id DESC
+                        LIMIT 1
+                    """, (message_id, message_id))
+                    user_msg = cursor.fetchone()
+                    if user_msg:
+                        sources = json.loads(row['sources']) if row['sources'] else []
+                        db.add_knowledge_gap(
+                            question=user_msg['content'],
+                            attempted_sources=sources,
+                            priority=3 if rating == 1 else 2
+                        )
+
+        return {"status": "ok", "feedback_id": feedback_id}
+
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.post("/feedback/correction")
+def add_correction(payload: Dict[str, Any]):
+    """
+    Add a correction to a message.
+    Body: { "message_id": int, "correction": str, "reason": str }
+    """
+    try:
+        message_id = payload.get("message_id")
+        correction = payload.get("correction")
+        reason = payload.get("reason", "")
+
+        if not message_id or not correction:
+            return JSONResponse(status_code=400, content={"error": "message_id and correction required"})
+
+        feedback_id = db.add_feedback(
+            message_id=message_id,
+            feedback_type="correction",
+            correction_text=correction,
+            reason=reason
+        )
+
+        # Log as high-priority learning opportunity
+        db.log_event("correction_submitted", {
+            "message_id": message_id,
+            "has_correction": True
+        })
+
+        return {"status": "ok", "feedback_id": feedback_id}
+
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.post("/feedback/source-rating")
+def rate_source(payload: Dict[str, Any]):
+    """
+    Rate a source's helpfulness.
+    Body: { "message_id": int, "source_name": str, "rating": int (-1, 0, 1) }
+    """
+    try:
+        message_id = payload.get("message_id")
+        source_name = payload.get("source_name")
+        rating = payload.get("rating")
+
+        if not all([message_id, source_name, rating is not None]):
+            return JSONResponse(status_code=400, content={"error": "message_id, source_name, and rating required"})
+
+        if rating not in [-1, 0, 1]:
+            return JSONResponse(status_code=400, content={"error": "rating must be -1, 0, or 1"})
+
+        rating_id = db.add_source_rating(
+            message_id=message_id,
+            source_name=source_name,
+            rating=rating
+        )
+
+        return {"status": "ok", "rating_id": rating_id}
+
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.get("/conversations")
+def list_conversations(limit: int = 50):
+    """List recent conversations."""
+    try:
+        conversations = db.list_conversations(limit=limit)
+        return {"status": "ok", "conversations": conversations}
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.get("/conversations/{session_id}")
+def get_conversation(session_id: str):
+    """Get a specific conversation with all messages."""
+    try:
+        conv = db.get_conversation(session_id)
+        if not conv:
+            return JSONResponse(status_code=404, content={"error": "Conversation not found"})
+
+        messages = db.get_conversation_messages(conv['id'])
+        conv['messages'] = messages
+
+        return {"status": "ok", "conversation": conv}
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.get("/analytics")
+def get_analytics(days: int = 7):
+    """Get analytics summary."""
+    try:
+        summary = db.get_analytics_summary(days=days)
+        top_sources = db.get_top_sources(limit=10)
+        knowledge_gaps = db.get_knowledge_gaps(resolved=False, limit=20)
+
+        return {
+            "status": "ok",
+            "summary": summary,
+            "top_sources": top_sources,
+            "knowledge_gaps": knowledge_gaps
+        }
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.get("/learning/knowledge-gaps")
+def get_learning_opportunities():
+    """Get unresolved knowledge gaps for learning."""
+    try:
+        gaps = db.get_knowledge_gaps(resolved=False, limit=50)
+        return {"status": "ok", "knowledge_gaps": gaps}
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.post("/learning/resolve-gap/{gap_id}")
+def resolve_gap(gap_id: int):
+    """Mark a knowledge gap as resolved."""
+    try:
+        db.resolve_knowledge_gap(gap_id)
+        return {"status": "ok", "message": f"Gap {gap_id} marked as resolved"}
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+# ---------- Document Management ----------
+
+@app.post("/ingest/trigger")
+def trigger_ingestion(force: bool = False):
+    """Manually trigger document ingestion."""
+    try:
+        ingestion = LocalIngestion(chroma_path=CHROMA_PATH)
+        ingestion.ingest_directory(force=force)
+        stats = ingestion.get_stats()
+        return {"status": "ok", "message": "Ingestion complete", "stats": stats}
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.get("/ingest/sources")
+def list_sources():
+    """List all ingested document sources."""
+    try:
+        ingestion = LocalIngestion(chroma_path=CHROMA_PATH)
+        sources = ingestion.list_sources()
+        return {"status": "ok", "sources": sources}
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+@app.delete("/ingest/source/{filename}")
+def remove_source(filename: str):
+    """Remove a source from the knowledge base."""
+    try:
+        ingestion = LocalIngestion(chroma_path=CHROMA_PATH)
+        ingestion.remove_source(filename)
+        return {"status": "ok", "message": f"Removed {filename}"}
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})

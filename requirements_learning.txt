@@ -1,0 +1,22 @@
+# Core dependencies
+openai==1.95.1
+chromadb==1.0.15
+python-dotenv==1.1.1
+
+# FastAPI backend
+fastapi==0.116.1
+uvicorn[standard]==0.35.0
+python-multipart>=0.0.9
+
+# Streamlit UI
+streamlit==1.47.0
+streamlit-authenticator==0.4.2
+requests==2.32.4
+
+# Document processing
+PyMuPDF==1.22.0  # PDF extraction
+beautifulsoup4==4.12.3
+ebooklib==0.18
+
+# Utilities
+tqdm==4.67.1
